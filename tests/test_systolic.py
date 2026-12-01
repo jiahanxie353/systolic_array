@@ -1,18 +1,21 @@
-
-
+"""Original array cases and SRAM functionality checks in one cocotb suite."""
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import os
+import random
+import subprocess
+import sys
 
 import cocotb
-from cocotb.clock import Clock
-from cocotb.triggers import FallingEdge, ReadOnly, RisingEdge
+from cocotb.triggers import Edge, ReadOnly, Timer
 from cocotb.utils import get_sim_time
 
 SIZE = 4
 EXPECTED_COMPUTE_CYCLES = 10
-CLOCK_PERIOD_NS = 10
+CLOCK_PERIOD_NS = 20
+ZERO_ADDR = 15
 INPUT_MAX = (1 << 32) - 1
 OUTPUT_MASK = (1 << 64) - 1
+_timing = None
 BASE = [
     [1, 2, 3, 4],
     [5, 6, 7, 8],
@@ -29,68 +32,160 @@ def matrix_product(a, b):
              for j in range(SIZE)] for i in range(SIZE)]
 
 
-def drive_inputs(dut, a_values, b_values):
-    for i in range(SIZE):
-        dut.a_in[i].value = a_values[i]
-        dut.b_in[i].value = b_values[i]
+def pack(values):
+    return sum(value << (32 * i) for i, value in enumerate(values))
 
 
-async def run_case(dut, name, a, b):
-    await FallingEdge(dut.clk)
-    dut.rst.value = 1
-    dut.start.value = 0
-    drive_inputs(dut, [0] * SIZE, [0] * SIZE)
-    # Reset clears accumulators. Zeros flush the unreset skew registers.
-    for _ in range(4):
-        await FallingEdge(dut.clk)
-    dut.rst.value = 0
-    dut.start.value = 1
-    await RisingEdge(dut.clk)
-    await ReadOnly()
-    accepted_at_ps = get_sim_time(unit="ps")
-    accepted_at = accepted_at_ps / 1000
+class TimingMonitor:
+    """Observe DUT signal edges independently of the clock-driving helper."""
+
+    def __init__(self):
+        self.rise_ps = None
+        self.rises = 0
+        self.done_rise_ps = None
+        self.done_width_ps = None
+
+    async def watch_clock(self, dut):
+        previous_edge_ps = None
+        previous_level = None
+        while True:
+            await Edge(dut.clk)
+            now = get_sim_time(unit="ps")
+            level = int(dut.clk.value)
+            if previous_edge_ps is not None:
+                width = now - previous_edge_ps
+                phase = "high" if previous_level else "low"
+                assert width == CLOCK_PERIOD_NS * 500, (
+                    f"clock {phase} phase: {width / 1000} ns, "
+                    f"expected {CLOCK_PERIOD_NS / 2} ns"
+                )
+            if level:
+                if self.rise_ps is not None:
+                    period = now - self.rise_ps
+                    assert period == CLOCK_PERIOD_NS * 1000, (
+                        f"clock period: {period / 1000} ns, expected {CLOCK_PERIOD_NS} ns"
+                    )
+                self.rise_ps = now
+                self.rises += 1
+            previous_edge_ps, previous_level = now, level
+
+    async def watch_done(self, dut):
+        while True:
+            await Edge(dut.done)
+            await ReadOnly()
+            # Ignore initialization before the first clock edge.
+            if self.rise_ps is None:
+                continue
+            now = get_sim_time(unit="ps")
+            assert now == self.rise_ps, "done changed between rising clock edges"
+            if int(dut.done.value):
+                self.done_rise_ps = now
+                self.done_width_ps = None
+            elif self.done_rise_ps is not None:
+                self.done_width_ps = now - self.done_rise_ps
+                assert self.done_width_ps == CLOCK_PERIOD_NS * 1000, (
+                    f"done pulse: {self.done_width_ps / 1000} ns, "
+                    f"expected one {CLOCK_PERIOD_NS} ns clock period"
+                )
+
+
+async def tick(dut, *, after_rise=None, **signals):
+    # 20 ns clock. OpenRAM captures at rising, operates at falling, then
+    # returns data after DELAY=3 ns. Return 4 ns after the falling edge.
+    for name, value in signals.items():
+        getattr(dut, name).value = value
+    await Timer(6, unit="ns")
+    dut.clk.value = 1
+    await Timer(2, unit="ns")
+    early = (dut.a_dout.value, dut.b_dout.value)
+    if after_rise:
+        for name, value in after_rise.items():
+            getattr(dut, name).value = value
+    await Timer(8, unit="ns")
+    dut.clk.value = 0
+    await Timer(4, unit="ns")
+    return early
+
+
+async def initialize(dut):
+    global _timing
+    for name in ("clk", "rst", "start", "a_csb", "a_web", "a_addr", "a_din",
+                 "b_csb", "b_web", "b_addr", "b_din"):
+        getattr(dut, name).value = 0
+    _timing = TimingMonitor()
+    cocotb.start_soon(_timing.watch_clock(dut))
+    cocotb.start_soon(_timing.watch_done(dut))
+    await tick(dut, rst=1, a_csb=1, b_csb=1, a_web=1, b_web=1)
+    await tick(dut)
+    await write_pair(dut, ZERO_ADDR, 0, ZERO_ADDR, 0)
+    await read_pair(dut, ZERO_ADDR, ZERO_ADDR)
+
+
+async def write_pair(dut, a_addr, a, b_addr, b):
+    await tick(dut, a_csb=0, b_csb=0, a_web=0, b_web=0,
+               a_addr=a_addr, b_addr=b_addr, a_din=a, b_din=b)
+
+
+async def read_pair(dut, a_addr, b_addr):
+    await tick(dut, a_csb=0, b_csb=0, a_web=1, b_web=1,
+               a_addr=a_addr, b_addr=b_addr)
+    return int(dut.a_dout.value), int(dut.b_dout.value)
+
+
+async def run_case(dut, name, a, b, *, a_base=0, b_base=0, reload=True):
+    """Run the original matrix checks, sourcing every operand from SRAM."""
+    await tick(dut, rst=1, start=0, a_csb=1, b_csb=1)
+    if reload:
+        for k in range(SIZE):
+            await write_pair(dut, a_base+k, pack([a[i][k] for i in range(SIZE)]),
+                             b_base+k, pack(b[k]))
+    # Flush skew registers using an actual SRAM zero-word read.
+    await read_pair(dut, ZERO_ADDR, ZERO_ADDR)
+    await reset_dut(dut)
+    # The first word is requested on start acceptance; SRAM returns it before
+    # compute cycle 1. Subsequent reads are issued one cycle ahead of sampling.
+    await tick(dut, rst=0, start=1, a_addr=a_base, b_addr=b_base)
+    accepted_at_ps = _timing.rise_ps
+    accepted_edge = _timing.rises
     assert int(dut.done.value) == 0, f"{name}: done asserted on start acceptance"
-    dut._log.info("%s: start accepted at %.3f ns; compute cycle 0, done=0",
-                  name, accepted_at)
-    await FallingEdge(dut.clk)
-    dut.start.value = 0
-
-    # Supply A column k and B row k; top performs skewing internally.
-    # After four input cycles, drive zeros while the array drains.
     for cycle in range(EXPECTED_COMPUTE_CYCLES):
-        drive_inputs(dut,
-                     [a[i][cycle] for i in range(SIZE)] if cycle < SIZE else [0] * SIZE,
-                     b[cycle] if cycle < SIZE else [0] * SIZE)
-        await RisingEdge(dut.clk)
-        await ReadOnly()
+        expected_a = pack([a[i][cycle] for i in range(SIZE)]) if cycle < SIZE else 0
+        expected_b = pack(b[cycle]) if cycle < SIZE else 0
+        assert int(dut.a_dout.value) == expected_a, f"{name}: activation cycle {cycle+1}"
+        assert int(dut.b_dout.value) == expected_b, f"{name}: weight cycle {cycle+1}"
+        await tick(dut, start=0,
+                   a_addr=a_base+cycle+1 if cycle < SIZE-1 else ZERO_ADDR,
+                   b_addr=b_base+cycle+1 if cycle < SIZE-1 else ZERO_ADDR)
         compute_cycle = cycle + 1
-        elapsed_ps = get_sim_time(unit="ps") - accepted_at_ps
-        elapsed_ns = elapsed_ps / 1000
+        elapsed_ps = _timing.rise_ps - accepted_at_ps
         expected_done = int(compute_cycle == EXPECTED_COMPUTE_CYCLES)
         actual_done = int(dut.done.value)
-        dut._log.info(
-            "%s: compute cycle %2d/%d | elapsed=%3.0f ns | done=%d expected=%d",
-            name, compute_cycle, EXPECTED_COMPUTE_CYCLES, elapsed_ns,
-            actual_done, expected_done,
+        dut._log.info("%s: compute cycle %d/%d, done=%d expected=%d",
+                      name, compute_cycle, EXPECTED_COMPUTE_CYCLES, actual_done, expected_done)
+        assert actual_done == expected_done, f"{name}: done on cycle {compute_cycle}"
+        assert _timing.rises - accepted_edge == compute_cycle, (
+            f"{name}: expected compute edge {compute_cycle}"
         )
-        assert actual_done == expected_done, (
-            f"{name}: compute cycle {compute_cycle}: done={actual_done}, "
-            f"expected {expected_done}; completion must occur exactly on cycle "
-            f"{EXPECTED_COMPUTE_CYCLES}"
+        assert elapsed_ps == compute_cycle * CLOCK_PERIOD_NS * 1000, (
+            f"{name}: compute cycle {compute_cycle} at {elapsed_ps / 1000} ns, "
+            f"expected {compute_cycle * CLOCK_PERIOD_NS} ns after start"
         )
-        assert elapsed_ps == compute_cycle * CLOCK_PERIOD_NS * 1000
-        if compute_cycle < EXPECTED_COMPUTE_CYCLES:
-            await FallingEdge(dut.clk)
-    dut._log.info("%s: TIMING PASS — done after exactly %d compute cycles (%.0f ns)",
-                  name, EXPECTED_COMPUTE_CYCLES, elapsed_ns)
+
+    expected_latency_ps = EXPECTED_COMPUTE_CYCLES * CLOCK_PERIOD_NS * 1000
+    assert _timing.done_rise_ps == accepted_at_ps + expected_latency_ps, (
+        f"{name}: done must rise exactly {EXPECTED_COMPUTE_CYCLES} cycles "
+        f"({expected_latency_ps / 1000} ns) after start acceptance"
+    )
+    dut._log.info("%s: TIMING PASS — done after %d cycles (%d ns), clock period %d ns",
+                  name, EXPECTED_COMPUTE_CYCLES,
+                  EXPECTED_COMPUTE_CYCLES * CLOCK_PERIOD_NS, CLOCK_PERIOD_NS)
 
     full_precision = matrix_product(a, b)
     if name.startswith("overflow"):
         assert all(value > OUTPUT_MASK for row in full_precision for value in row)
     # The RTL has no saturation or overflow flag: each sum wraps modulo 2**64.
     expected = [[value & OUTPUT_MASK for value in row] for row in full_precision]
-    actual = [[int(dut.y_out[i][j].value) for j in range(SIZE)]
-              for i in range(SIZE)]
+    actual = read_outputs(dut)
     def format_matrix(matrix):
         return "\n".join("  [" + ", ".join(f"{value:20d}" for value in row) + "]"
                          for row in matrix)
@@ -108,21 +203,21 @@ async def run_case(dut, name, a, b):
                 f"got {actual[i][j]}; A={a}, B={b}"
             )
 
-    await RisingEdge(dut.clk)
-    await ReadOnly()
+    await tick(dut)
     assert int(dut.done.value) == 0, f"{name}: done lasted more than one cycle"
+    assert _timing.done_width_ps == CLOCK_PERIOD_NS * 1000
 
 
 @cocotb.test()
 async def cycles_test(dut):
     """Verify done stays low for cycles 1–9 and asserts on compute cycle 10."""
-    initialize(dut)
+    await initialize(dut)
     await run_case(dut, "cycles_test", BASE, IDENTITY)
 
 
 @cocotb.test()
 async def test_identity(dut):
-    initialize(dut)
+    await initialize(dut)
     a = BASE
     b = IDENTITY
     await run_case(dut, "identity", a, b)
@@ -130,7 +225,7 @@ async def test_identity(dut):
 
 @cocotb.test()
 async def test_zeros(dut):
-    initialize(dut)
+    await initialize(dut)
     a = BASE
     b = ZEROS
     await run_case(dut, "zeros", a, b)
@@ -138,7 +233,7 @@ async def test_zeros(dut):
 
 @cocotb.test()
 async def test_ones(dut):
-    initialize(dut)
+    await initialize(dut)
     a = BASE
     b = ONES
     await run_case(dut, "ones", a, b)
@@ -146,7 +241,7 @@ async def test_ones(dut):
 
 @cocotb.test()
 async def test_random_1(dut):
-    initialize(dut)
+    await initialize(dut)
     a = [
         [3, 10, 3, 7],
         [13, 15, 14, 7],
@@ -164,7 +259,7 @@ async def test_random_1(dut):
 
 @cocotb.test()
 async def test_random_2(dut):
-    initialize(dut)
+    await initialize(dut)
     a = [
         [11, 11, 14, 13],
         [2, 12, 15, 3],
@@ -182,7 +277,7 @@ async def test_random_2(dut):
 
 @cocotb.test()
 async def test_random_3(dut):
-    initialize(dut)
+    await initialize(dut)
     a = [
         [13, 6, 9, 8],
         [0, 1, 4, 14],
@@ -200,7 +295,7 @@ async def test_random_3(dut):
 
 @cocotb.test()
 async def test_overflow_max(dut):
-    initialize(dut)
+    await initialize(dut)
     a = [
         [4294967295, 4294967295, 4294967295, 4294967295],
         [4294967295, 4294967295, 4294967295, 4294967295],
@@ -218,7 +313,7 @@ async def test_overflow_max(dut):
 
 @cocotb.test()
 async def test_overflow_power_of_two(dut):
-    initialize(dut)
+    await initialize(dut)
     a = [
         [2147483648, 2147483648, 2147483648, 2147483648],
         [2147483648, 2147483648, 2147483648, 2147483648],
@@ -236,7 +331,7 @@ async def test_overflow_power_of_two(dut):
 
 @cocotb.test()
 async def test_overflow_random_1(dut):
-    initialize(dut)
+    await initialize(dut)
     a = [
         [3639097038, 4104508779, 3535528338, 4186293486],
         [3251360142, 3419156099, 3221684968, 4190235211],
@@ -254,7 +349,7 @@ async def test_overflow_random_1(dut):
 
 @cocotb.test()
 async def test_overflow_random_2(dut):
-    initialize(dut)
+    await initialize(dut)
     a = [
         [3643629302, 4028692615, 3251573437, 3449146375],
         [4057343882, 3378922353, 3331553232, 3966440610],
@@ -271,18 +366,19 @@ async def test_overflow_random_2(dut):
 
 
 def read_outputs(dut):
-    return [[int(dut.y_out[i][j].value) for j in range(SIZE)] for i in range(SIZE)]
+    packed = int(dut.y_out.value)
+    return [[(packed >> (64*(SIZE*i+j))) & OUTPUT_MASK
+             for j in range(SIZE)] for i in range(SIZE)]
 
 
-async def step(dut, *, rst=0, start=0, a=None, b=None):
-    """Drive on falling edges and sample after the next rising edge settles."""
-    await FallingEdge(dut.clk)
-    dut.rst.value = rst
-    dut.start.value = start
-    drive_inputs(dut, a if a is not None else [0] * SIZE,
-                 b if b is not None else [0] * SIZE)
-    await RisingEdge(dut.clk)
-    await ReadOnly()
+async def step(dut, *, rst=0, start=0, a_addr=ZERO_ADDR, b_addr=ZERO_ADDR):
+    """Sample one array cycle; request addresses for the following cycle.
+
+    SRAM data requested on the previous rising edge is consumed this cycle.
+    Memory control tests use tick directly to exercise writes and chip selects.
+    """
+    await tick(dut, rst=rst, start=start, a_csb=0, b_csb=0,
+               a_web=1, b_web=1, a_addr=a_addr, b_addr=b_addr)
 
 
 async def reset_dut(dut):
@@ -292,25 +388,20 @@ async def reset_dut(dut):
         assert int(dut.done.value) == 0, "done asserted during reset"
 
 
-def initialize(dut):
-    dut.rst.value = 1
-    dut.start.value = 0
-    drive_inputs(dut, [0] * SIZE, [0] * SIZE)
-    cocotb.start_soon(Clock(dut.clk, CLOCK_PERIOD_NS, unit="ns").start())
-
-
 @cocotb.test()
 async def test_idle_without_start(dut):
     """Nonzero inputs must not trigger work; completed results stay stable."""
-    initialize(dut)
+    await initialize(dut)
+    await write_pair(dut, 10, pack([7, 8, 9, 10]), 10, pack([11, 12, 13, 14]))
+    await write_pair(dut, 11, pack([INPUT_MAX]*SIZE), 11, pack([INPUT_MAX]*SIZE))
     await reset_dut(dut)
     for _ in range(15):
-        await step(dut, a=[7, 8, 9, 10], b=[11, 12, 13, 14])
+        await step(dut, a_addr=10, b_addr=10)
         assert read_outputs(dut) == ZEROS, "computed without start"
         assert int(dut.done.value) == 0, "done asserted without start"
     await run_case(dut, "idle_setup", BASE, IDENTITY)
     for _ in range(15):
-        await step(dut, a=[INPUT_MAX] * SIZE, b=[INPUT_MAX] * SIZE)
+        await step(dut, a_addr=11, b_addr=11)
         assert read_outputs(dut) == BASE, "idle changed completed outputs"
         assert int(dut.done.value) == 0, "idle unexpectedly restarted"
 
@@ -318,11 +409,12 @@ async def test_idle_without_start(dut):
 @cocotb.test()
 async def test_reset_during_compute(dut):
     """Synchronous reset aborts work, wins over start, and permits recovery."""
-    initialize(dut)
+    await initialize(dut)
+    await write_pair(dut, 10, pack([3]*SIZE), 10, pack([4]*SIZE))
     await reset_dut(dut)
-    await step(dut, start=1)
+    await step(dut, start=1, a_addr=10, b_addr=10)
     for _ in range(3):
-        await step(dut, a=[3] * SIZE, b=[4] * SIZE)
+        await step(dut, a_addr=10, b_addr=10)
     assert any(value for row in read_outputs(dut) for value in row), "no work before reset"
     await step(dut, rst=1, start=1)
     assert read_outputs(dut) == ZEROS, "reset did not clear partial results"
@@ -339,7 +431,7 @@ async def test_reset_during_compute(dut):
 @cocotb.test()
 async def test_start_behavior(dut):
     """Busy start is ignored; held start is accepted again on returning to IDLE."""
-    initialize(dut)
+    await initialize(dut)
     await reset_dut(dut)
     await step(dut, start=1)
     # A second pulse during COMPUTE must not restart the ten-cycle counter.
@@ -364,19 +456,69 @@ async def test_start_behavior(dut):
         assert int(dut.done.value) == int(cycle == 9), "held start did not trigger a second operation"
 
 
-if __name__ == "__main__":
-    from cocotb_tools.runner import get_runner
+@cocotb.test()
+async def memory_read_write_controls_addresses_and_latency(dut):
+    await initialize(dut)
+    rng = random.Random(217)
+    a_words = [rng.getrandbits(128) for _ in range(16)]
+    b_words = [rng.getrandbits(128) for _ in range(16)]
+    for addr in range(16):
+        await write_pair(dut, addr, a_words[addr], 15-addr, b_words[15-addr])
+    for addr in reversed(range(16)):
+        assert await read_pair(dut, addr, 15-addr) == (a_words[addr], b_words[15-addr])
+    # csb=1 inhibits writes, including at both address boundaries.
+    for addr in (0, 7, 15):
+        await tick(dut, a_csb=1, b_csb=1, a_web=0, b_web=0,
+                   a_addr=addr, b_addr=addr, a_din=0, b_din=0)
+        assert await read_pair(dut, addr, addr) == (a_words[addr], b_words[addr])
+    # web=1 reads even when din changes: no accidental write-through.
+    await tick(dut, a_web=1, b_web=1, a_addr=3, b_addr=8, a_din=0, b_din=0)
+    assert await read_pair(dut, 3, 8) == (a_words[3], b_words[8])
+    # Each SRAM has independent chip select and write enable.
+    await tick(dut, a_web=0, b_web=1, a_addr=4, b_addr=9, a_din=7, b_din=11)
+    a_words[4] = 7
+    assert await read_pair(dut, 4, 9) == (7, b_words[9])
+    await tick(dut, a_csb=1, b_csb=0, a_web=0, b_web=0,
+               a_addr=4, b_addr=9, a_din=13, b_din=19)
+    b_words[9] = 19
+    assert await read_pair(dut, 4, 9) == (7, 19)
+    # Controls, address and write data are captured on the rising edge.
+    await tick(dut, a_csb=0, b_csb=0, a_web=0, b_web=0,
+               a_addr=1, b_addr=2, a_din=123, b_din=456,
+               after_rise={"a_addr": 10, "b_addr": 11, "a_din": 999, "b_din": 999})
+    a_words[1], b_words[2] = 123, 456
+    assert await read_pair(dut, 1, 2) == (123, 456)
+    assert await read_pair(dut, 10, 11) == (a_words[10], b_words[11])
+    early = await tick(dut, a_addr=0, b_addr=15, after_rise={"a_addr": 5, "b_addr": 6})
+    for sampled, expected in zip(early, (a_words[0], b_words[15])):
+        assert not sampled.is_resolvable or int(sampled) != expected, "read arrived before falling edge"
+    assert (int(dut.a_dout.value), int(dut.b_dout.value)) == (a_words[0], b_words[15])
+    # Back-to-back reads, all addresses, also prove reads were nondestructive.
+    for addr in range(16):
+        assert await read_pair(dut, addr, addr) == (a_words[addr], b_words[addr])
+    # Reset belongs to the array; it must not clear either SRAM.
+    await tick(dut, rst=0)
+    await tick(dut, rst=1)
+    assert await read_pair(dut, 0, 15) == (a_words[0], b_words[15])
 
-    source_dir = Path(__file__).resolve().parent
-    with TemporaryDirectory(prefix="systolic-cocotb-") as build_dir:
-        runner = get_runner("verilator")
-        runner.build(
-            sources=[source_dir / filename for filename in
-                     ("mac_cell.sv", "controller.sv", "top.sv")],
-            hdl_toplevel="top",
-            build_dir=build_dir,
-            build_args=["-Wno-fatal"],
-            timescale=("1ns", "1ps"),
-        )
-        runner.test(hdl_toplevel="top", test_module="test_systolic",
-                    test_dir=source_dir, results_xml=Path(build_dir) / "results.xml")
+
+@cocotb.test()
+async def test_sram_alignment_and_reuse(dut):
+    """Address offsets, sparse routing, and repeated runs without reloading."""
+    await initialize(dut)
+    for k in range(SIZE):
+        a, b = [[0]*SIZE for _ in range(SIZE)], [[0]*SIZE for _ in range(SIZE)]
+        a[(k+1) % SIZE][k] = 17
+        b[k][(k+2) % SIZE] = 23
+        await run_case(dut, f"sram_sparse_{k}", a, b, a_base=8, b_base=4)
+        for index in range(SIZE):
+            assert await read_pair(dut, 8+index, 4+index) == (
+                pack([a[i][index] for i in range(SIZE)]), pack(b[index]))
+        await run_case(dut, f"sram_reuse_{k}", a, b, a_base=8, b_base=4, reload=False)
+
+
+if __name__ == "__main__":
+    # Keep Python invocation and make on the same build/test path.
+    env = os.environ.copy()
+    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
+    subprocess.run(["make", "-C", str(Path(__file__).resolve().parent)], env=env, check=True)
