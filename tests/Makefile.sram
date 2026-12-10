@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := sim
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
-LHD ?= $(ROOT)/../livehd/bazel-bin/lhd/lhd
+# Use the pinned LiveHD submodule by default. Override LHD for an external build.
+LHD ?= $(ROOT)/livehd/bazel-bin/lhd/lhd
 SIM := verilator
 TOPLEVEL_LANG := verilog
 TOPLEVEL := sram_top
@@ -25,11 +26,11 @@ $(ROOT)/generated/openram/lg.stamp: $(ROOT)/generated/openram/model.stamp $(LHD)
 	$(LHD) compile $(ROOT)/generated/openram/sram_128x16_ports.v --top sram_128x16 --emit-dir lg:$(ROOT)/generated/openram/lg --workdir $(ROOT)/generated/openram/import-work
 	touch $@
 
-$(ROOT)/generated/sram/core.stamp: $(ROOT)/src_pyrope/top.prp $(LHD)
+$(ROOT)/generated/sram/core.stamp: $(ROOT)/src/src_pyrope/top.prp $(LHD)
 	$(LHD) compile $< --emit-dir lg:$(ROOT)/generated/sram/core-lg --workdir $(ROOT)/generated/sram/core-work
 	touch $@
 
-$(ROOT)/generated/sram/sram_top.sram_top.v: $(ROOT)/src_pyrope/sram_top.prp $(LHD) $(ROOT)/generated/openram/lg.stamp $(ROOT)/generated/sram/core.stamp
+$(ROOT)/generated/sram/sram_top.sram_top.v: $(ROOT)/src/src_pyrope/sram_top.prp $(LHD) $(ROOT)/generated/openram/lg.stamp $(ROOT)/generated/sram/core.stamp
 	$(LHD) compile $< lg:$(ROOT)/generated/sram/core-lg lg:$(ROOT)/generated/openram/lg --top sram_top.sram_top --emit-dir verilog:$(ROOT)/generated/sram --workdir $(ROOT)/generated/sram/link-work
 
 $(ROOT)/generated/sram/top.top.v: $(ROOT)/generated/sram/sram_top.sram_top.v

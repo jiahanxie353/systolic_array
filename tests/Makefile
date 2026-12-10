@@ -1,7 +1,8 @@
 .DEFAULT_GOAL := sim
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 DESIGN ?= sv
-LHD ?= $(ROOT)/../livehd/bazel-bin/lhd/lhd
+# Use the pinned LiveHD submodule by default. Override LHD for an external build.
+LHD ?= $(ROOT)/livehd/bazel-bin/lhd/lhd
 SIM := verilator
 TOPLEVEL_LANG := verilog
 TOPLEVEL := sram_top
