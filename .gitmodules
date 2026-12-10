@@ -1,6 +1,6 @@
 [submodule "livehd"]
 	path = livehd
-	url = /Users/meghanareddy/research/livehd
+	url = https://github.com/masc-ucsc/livehd.git
 [submodule "openram"]
 	path = openram
 	url = https://github.com/VLSIDA/OpenRAM.git
